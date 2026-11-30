@@ -1,19 +1,15 @@
 """Submitting reports. The client mints the report uuid, so retries are safe."""
 import math
-from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
-from . import quality
 from . import validate as v
 from .codes import Op
-from .db import lock
+from .db import first, live_table, rows, rpc, table
 from .http import ApiError
-from .responses import enqueue
 
 PROXIMITY_M = 300
 ACCURACY_M = 50
 MAX_QUEUED_S = 300
-PER_ROUTE_TYPE = timedelta(minutes=5)
-PER_DAY = 30  # counted over a rolling 24 hours
 PAYLOAD = ("type", "route_uuid", "stop_uuid", "bus_type_uuid", "arrival_status",
            "occupancy_level", "fare_origin_stop_uuid", "fare_destination_stop_uuid",
            "fare_amount", "fare_class")
@@ -62,20 +58,18 @@ def parse_location(data):
             v.number(location.get("accuracy_m"), "location.accuracy_m", 0, 1e7))
 
 
-def _check_route(tx, report):
+def _check_route(report):
     """Check the references and return the route's stops by uuid."""
-    ok = tx.one(
-        "SELECT 1 AS ok FROM public.route r, public.bus_type b"
-        " WHERE r.uuid = %s AND r.is_active AND r.archived_at IS NULL"
-        " AND b.uuid = %s AND b.archived_at IS NULL",
-        (report["route_uuid"], report["bus_type_uuid"]))
-    if not ok:
+    if not first(live_table("route", "uuid").eq("uuid", report["route_uuid"])
+                 .eq("is_active", True)):
         raise v.invalid("route_uuid")
-    rows = tx.all(
-        "SELECT s.uuid, s.latitude, s.longitude, rs.rank FROM public.route_stop rs"
-        " JOIN public.stop s ON s.uuid = rs.stop_uuid WHERE rs.route_uuid = %s"
-        " AND rs.archived_at IS NULL AND s.archived_at IS NULL", (report["route_uuid"],))
-    stops = {row["uuid"]: row for row in rows}
+    if not first(live_table("bus_type", "uuid").eq("uuid", report["bus_type_uuid"])):
+        raise v.invalid("bus_type_uuid")
+    ranks = {row["stop_uuid"]: row["rank"] for row in rows(
+        live_table("route_stop", "stop_uuid,rank").eq("route_uuid", report["route_uuid"]))}
+    found = rows(live_table("stop", "uuid,latitude,longitude").in_("uuid", list(ranks))
+                 ) if ranks else []
+    stops = {stop["uuid"]: {**stop, "rank": ranks[stop["uuid"]]} for stop in found}
     for name in ("stop_uuid", "fare_origin_stop_uuid", "fare_destination_stop_uuid"):
         if report[name] and report[name] not in stops:
             raise v.invalid(name)
@@ -98,49 +92,34 @@ def _check_location(location, stops):
     return True
 
 
-def submit(tx, account, data):
+def _same(existing, report):
+    amount = existing["fare_amount"]
+    stored = {**existing, "fare_amount": None if amount is None else Decimal(str(amount))}
+    return all(stored[name] == report[name] for name in PAYLOAD)
+
+
+def submit(account, data):
     report = parse(data)
     location = parse_location(data)
     queued = v.integer(data.get("queued_seconds", 0), "queued_seconds")
     if not account["consented_at"]:
         raise ApiError(Op.CONSENT_REQUIRED)
-    lock(tx, "account:" + account["uuid"])  # makes the limits below race-free
 
     # A replay must be answered before the staleness and rate-limit checks.
-    existing = tx.one(f"SELECT account_uuid, {', '.join(PAYLOAD)} FROM public.report"
-                      " WHERE uuid = %s", (report["uuid"],))
+    existing = first(table("report").select("account_uuid," + ",".join(PAYLOAD))
+                     .eq("uuid", report["uuid"]))
     if existing:
-        same = (existing["account_uuid"] == account["uuid"]
-                and all(existing[name] == report[name] for name in PAYLOAD))
-        if not same:
+        if existing["account_uuid"] != account["uuid"] or not _same(existing, report):
             raise ApiError(Op.CONFLICT)
         return {"uuid": report["uuid"]}, Op.ALREADY_DONE
 
     if queued > MAX_QUEUED_S:
         raise ApiError(Op.REPORT_STALE)
-    stops = _check_route(tx, report)
-    verified = _check_location(location, stops)
-
-    now = datetime.now(timezone.utc)
-    counts = tx.one(
-        "SELECT count(*) AS day,"
-        " count(*) FILTER (WHERE route_uuid = %s AND type = %s AND reported_at > %s) AS recent"
-        " FROM public.report WHERE account_uuid = %s AND reported_at > %s",
-        (report["route_uuid"], report["type"], now - PER_ROUTE_TYPE,
-         account["uuid"], now - timedelta(days=1)))
-    if counts["recent"]:
-        raise ApiError(Op.RATE_LIMITED)
-    if counts["day"] >= PER_DAY:
-        raise ApiError(Op.DAILY_LIMIT)
-
-    weight = account["trust_weight"] if verified else min(account["trust_weight"], 1)
-    row = {**report, "account_uuid": account["uuid"], "created_by": account["uuid"],
-           "location_verified": verified, "trust_weight": weight,
-           "reported_at": now, "created_at": now, "updated_at": now}
-    tx.run(f"INSERT INTO public.report ({', '.join(row)})"
-           f" VALUES ({', '.join(['%s'] * len(row))})", list(row.values()))
-
-    if account["trust_weight"] == 0:
-        enqueue(tx, report["uuid"], "low_trust")
-    quality.recompute(tx, row)
-    return {"uuid": report["uuid"], "location_verified": verified}, Op.SAVED
+    verified = _check_location(location, _check_route(report))
+    payload = dict(report)
+    if payload["fare_amount"] is not None:
+        payload["fare_amount"] = str(payload["fare_amount"])
+    # Rate limits, the insert and the current value happen in one transaction.
+    result = rpc("ss_submit_report", p_account=account["uuid"], p_report=payload,
+                 p_verified=verified)
+    return {"uuid": report["uuid"], "location_verified": verified}, Op[result["result"]]

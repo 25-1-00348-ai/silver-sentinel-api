@@ -1,9 +1,13 @@
-"""The database is mocked: each test scripts what queries return."""
-from contextlib import contextmanager
-from datetime import datetime, timezone
+"""The database is mocked at the network: real query builders and the real gated
+transport run against a fake Supabase that each test scripts.
+"""
+import json
 
+import httpx
 import pytest
+from postgrest import SyncPostgrestClient
 
+import supabase_client
 from app import create_app
 from sentinel import auth
 
@@ -12,69 +16,75 @@ SECRET = "test-secret"
 ORIGIN = "https://web.example"
 
 
-class FakeDb:
-    """Matches SQL by substring. The first matching rule wins.
-
-    Defaults: all() -> [], one() -> None, run() -> 1.
-    """
+class FakeSupabase(httpx.BaseTransport):
+    """Answers by table or function name. Default: no rows; functions say SAVED."""
 
     def __init__(self):
-        self.rules = []
-        self.calls = []
+        self.answers = {}
+        self.requests = []
 
-    def on(self, fragment, result):
-        self.rules.append((fragment, result))
+    def on(self, name, answer, method=None):
+        """answer: JSON data, an httpx.Response factory, or an exception to raise."""
+        self.answers[(method, name)] = answer
 
-    def _answer(self, sql, params, default):
-        self.calls.append((sql, list(params)))
-        for fragment, result in self.rules:
-            if fragment in sql:
-                if isinstance(result, Exception):
-                    raise result
-                return result
-        return default
+    def handle_request(self, request):
+        self.requests.append(request)
+        name = request.url.path.rsplit("/", 1)[-1]
+        default = {"result": "SAVED"} if "/rpc/" in request.url.path else []
+        answer = self.answers.get((request.method, name),
+                                  self.answers.get((None, name), default))
+        if isinstance(answer, Exception):
+            raise answer
+        if callable(answer):
+            return answer()
+        return httpx.Response(200, json=answer)
 
-    def all(self, sql, params=()):
-        return self._answer(sql, params, [])
+    def sent(self, name, method=None):
+        return [r for r in self.requests if r.url.path.rsplit("/", 1)[-1] == name
+                and method in (None, r.method)]
 
-    def one(self, sql, params=()):
-        return self._answer(sql, params, None)
+    def body(self, name, method="POST"):
+        return json.loads(self.sent(name, method)[-1].content)
 
-    def run(self, sql, params=()):
-        return self._answer(sql, params, 1)
 
-    def ran(self, fragment):
-        return [call for call in self.calls if fragment in call[0]]
-
-    @contextmanager
-    def transaction(self):
-        yield self
+def api_error(code, message="error", status=400):
+    return lambda: httpx.Response(
+        status, json={"code": code, "message": message, "details": None, "hint": None})
 
 
 def account(role="contributor", **changes):
     return {"uuid": USER, "role": role, "status": "active", "suspension_reason": None,
-            "trust_weight": 1, "locale": "en", "consented_at": datetime.now(timezone.utc),
+            "trust_weight": 1, "locale": "en", "consented_at": "2026-01-01T00:00:00+00:00",
             "privacy_notice_version": "1", "deletion_requested_at": None,
             "display_name": "Rider", **changes}
 
 
+def make_client():
+    settings = {"SESSION_SECRET": SECRET, "CRON_SECRET": "cron",
+                "APPEAL_EMAIL": "appeal@example.org", "ALLOWED_ORIGINS": {ORIGIN},
+                "LOG_LEVEL": "INFO"}
+    return create_app(settings).test_client()
+
+
 @pytest.fixture
-def db():
-    return FakeDb()
+def db(monkeypatch):
+    fake = FakeSupabase()
+    postgrest = SyncPostgrestClient(
+        "https://project.example/rest/v1", retry_enabled=False,
+        http_client=httpx.Client(transport=supabase_client.GatedTransport(inner=fake)))
+    monkeypatch.setattr(supabase_client, "get_supabase",
+                        lambda require_server_key=False: postgrest)
+    return fake
 
 
 @pytest.fixture
 def client(db):
-    settings = {"DATABASE_URL": "", "SESSION_SECRET": SECRET, "CRON_SECRET": "cron",
-                "APPEAL_EMAIL": "appeal@example.org", "ALLOWED_ORIGINS": {ORIGIN},
-                "LOG_LEVEL": "INFO"}
-    return create_app(settings, db).test_client()
+    return make_client()
 
 
 @pytest.fixture
 def signed_in(db):
     def sign_in(role="contributor", **changes):
-        # Matches only the session lookup, not other reads of the account table.
-        db.on("deletion_requested_at, display_name", account(role, **changes))
+        db.on("account", [account(role, **changes)], method="GET")
         return {"Authorization": "Bearer " + auth.issue(USER, SECRET)}
     return sign_in

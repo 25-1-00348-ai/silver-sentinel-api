@@ -1,11 +1,12 @@
 """Response envelope, error handling, JSON encoding and CORS."""
 import logging
-from datetime import date, datetime, time
-from decimal import Decimal
 
-import psycopg
+import httpx
 from flask import jsonify, request
+from postgrest.exceptions import APIError
 from werkzeug.exceptions import HTTPException
+
+from supabase_client import SupabaseConfigError, start_budget
 
 from .codes import Op
 
@@ -24,38 +25,48 @@ def reply(data=None, op=Op.OK):
     return jsonify(body), op.status
 
 
-def _encode(value):
-    if isinstance(value, (datetime, date, time)):
-        return value.isoformat()
-    if isinstance(value, Decimal):
-        return f"{value:.2f}" if value.as_tuple().exponent >= -2 else str(value)
-    raise TypeError(f"Cannot encode {type(value).__name__}")
-
-
 def _database_error(error):
-    if isinstance(error, psycopg.errors.UniqueViolation):
+    code = str(error.code or "")
+    if code == "P0001":  # raised on purpose by our functions, with an opCode
+        return Op.__members__.get(error.message, Op.SERVER_ERROR)
+    if code == "23505":
         return Op.CONFLICT
-    if isinstance(error, (psycopg.errors.QueryCanceled, psycopg.errors.LockNotAvailable)):
+    if code in ("57014", "55P03"):
         return Op.TIMEOUT
-    if isinstance(error, (psycopg.DataError, psycopg.IntegrityError)):
+    if code.startswith(("22", "23")):
         return Op.INVALID_INPUT
-    if isinstance(error, psycopg.OperationalError):
-        return Op.UNAVAILABLE
     return Op.SERVER_ERROR
 
 
 def install(app, allowed_origins):
-    app.json.default = _encode
     app.url_map.strict_slashes = False
+    app.before_request(start_budget)
 
     @app.errorhandler(ApiError)
     def api_error(error):
         return reply(error.data, error.op)
 
-    @app.errorhandler(psycopg.Error)
+    @app.errorhandler(SupabaseConfigError)
+    def config_error(error):
+        log.error("Supabase is not configured: %s", error)
+        return reply(op=Op.UNAVAILABLE)
+
+    @app.errorhandler(APIError)
     def database_error(error):
-        log.exception("Database error on %s %s", request.method, request.path)
+        if error.code != "P0001":
+            log.exception("Database error on %s %s", request.method, request.path)
         return reply(op=_database_error(error))
+
+    @app.errorhandler(httpx.HTTPError)
+    def transport_error(error):
+        log.exception("Database unreachable on %s %s", request.method, request.path)
+        return reply(op=Op.TIMEOUT if isinstance(error, httpx.TimeoutException)
+                     else Op.UNAVAILABLE)
+
+    @app.errorhandler(ImportError)
+    def import_error(error):
+        log.exception("A library could not be loaded")
+        return reply(op=Op.UNAVAILABLE)
 
     @app.errorhandler(HTTPException)
     def http_error(error):

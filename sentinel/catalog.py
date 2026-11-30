@@ -1,97 +1,119 @@
 """Public, read-only browsing: bus types, routes, stops, schedules, fares, live."""
+from datetime import datetime, timezone
+
 from . import validate as v
 from .codes import Op
+from .db import first, live_table, rows
 from .http import ApiError
 from .paging import page
-from .quality import WINDOWS
 
-LAST = 2147483647  # sorts unranked rows after ranked ones
+FRESHNESS_S = {"occupancy": 15 * 60, "arrival": 30 * 60, "fare": 30 * 24 * 3600}
 
 
-def _like(term):
-    term = term.strip()[:100]
+def money(value):
+    return None if value is None else f"{value:.2f}"
+
+
+def parse_time(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _term(term):
+    """An ILIKE 'contains' pattern with the user's wildcards made literal."""
+    term = term.strip()[:100].replace("*", "")  # PostgREST reads * as a wildcard
     for char in ("\\", "%", "_"):
         term = term.replace(char, "\\" + char)
     return f"%{term}%"
 
 
-def _route(tx, route_uuid):
+def quoted(value):
+    """Quote a value used inside an or=() filter, so commas stay data."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _route(route_uuid):
     route_uuid = v.uuid(route_uuid, "route_uuid")
-    if not tx.one("SELECT 1 AS ok FROM public.route WHERE uuid = %s AND is_active"
-                  " AND archived_at IS NULL", (route_uuid,)):
+    if not first(live_table("route", "uuid").eq("uuid", route_uuid).eq("is_active", True)):
         raise ApiError(Op.NOT_FOUND)
     return route_uuid
 
 
-def bus_types(tx, args):
-    return page(tx, args, "SELECT uuid, name FROM public.bus_type", ["archived_at IS NULL"], [],
-                [(f"COALESCE(rank, {LAST})", "int"), ("uuid", "uuid")])
+def bus_types(args):
+    return page(args, live_table("bus_type", "uuid,name"), "rank", "uuid")
 
 
-def routes(tx, args):
-    where, params = ["archived_at IS NULL", "is_active"], []
+def routes(args):
+    query = live_table("route", "uuid,code,name,origin_name,destination_name").eq(
+        "is_active", True)
     if args.get("q"):
-        where.append("(name ILIKE %s OR code ILIKE %s OR origin_name ILIKE %s"
-                     " OR destination_name ILIKE %s)")
-        params += [_like(args["q"])] * 4
-    return page(tx, args,
-                "SELECT uuid, code, name, origin_name, destination_name FROM public.route",
-                where, params, [(f"COALESCE(rank, {LAST})", "int"), ("uuid", "uuid")])
+        pattern = quoted(_term(args["q"]))
+        query = query.or_(",".join(
+            f"{column}.ilike.{pattern}"
+            for column in ("name", "code", "origin_name", "destination_name")))
+    return page(args, query, "rank", "uuid")
 
 
-def stops(tx, args):
-    where, params = ["archived_at IS NULL"], []
+def stops(args):
+    query = live_table("stop", "uuid,name,latitude,longitude")
     if args.get("q"):
-        where.append("name ILIKE %s")
-        params.append(_like(args["q"]))
-    return page(tx, args, "SELECT uuid, name, latitude, longitude FROM public.stop",
-                where, params, [("lower(name)", "text"), ("uuid", "uuid")])
+        query = query.ilike("name", _term(args["q"]))
+    return page(args, query, "name", "uuid")
 
 
-def route_stops(tx, route_uuid, args):
-    route_uuid = _route(tx, route_uuid)
-    return page(tx, args,
-                "SELECT s.uuid, s.name, s.latitude, s.longitude, rs.rank"
-                " FROM public.route_stop rs JOIN public.stop s ON s.uuid = rs.stop_uuid",
-                ["rs.route_uuid = %s", "rs.archived_at IS NULL", "s.archived_at IS NULL"],
-                [route_uuid], [("rs.rank", "int"), ("rs.uuid", "uuid")])
+def route_stops(route_uuid, args):
+    result = page(args, live_table("route_stop", "stop_uuid,rank").eq(
+        "route_uuid", _route(route_uuid)), "rank", "uuid")
+    ids = [item["stop_uuid"] for item in result["items"]]
+    found = rows(live_table("stop", "uuid,name,latitude,longitude").in_("uuid", ids)) if ids else []
+    by_id = {stop["uuid"]: stop for stop in found}
+    result["items"] = [{**by_id[item["stop_uuid"]], "rank": item["rank"]}
+                       for item in result["items"] if item["stop_uuid"] in by_id]
+    return result
 
 
-def schedules(tx, route_uuid, args):
-    where, params = ["route_uuid = %s", "archived_at IS NULL"], [_route(tx, route_uuid)]
+def schedules(route_uuid, args):
+    query = live_table(
+        "baseline_schedule",
+        "uuid,stop_uuid,bus_type_uuid,day_type,departure_time,updated_at",
+    ).eq("route_uuid", _route(route_uuid))
     if args.get("day_type"):
-        where.append("day_type = %s")
-        params.append(v.choice(args["day_type"], "day_type",
-                               ("weekday", "saturday", "sunday_holiday")))
-    return page(tx, args,
-                "SELECT uuid, stop_uuid, bus_type_uuid, day_type, departure_time, updated_at"
-                " FROM public.baseline_schedule",
-                where, params, [("departure_time", "time"), ("uuid", "uuid")])
+        query = query.eq("day_type", v.choice(args["day_type"], "day_type",
+                                              ("weekday", "saturday", "sunday_holiday")))
+    return page(args, query, "departure_time", "uuid")
 
 
-def fares(tx, route_uuid, args):
-    return page(tx, args,
-                "SELECT uuid, bus_type_uuid, origin_stop_uuid, destination_stop_uuid,"
-                " regular_amount, discounted_amount, updated_at FROM public.baseline_fare",
-                ["route_uuid = %s", "archived_at IS NULL"], [_route(tx, route_uuid)],
-                [("uuid", "uuid")])
+def fares(route_uuid, args):
+    result = page(args, live_table(
+        "baseline_fare",
+        "uuid,bus_type_uuid,origin_stop_uuid,destination_stop_uuid,"
+        "regular_amount,discounted_amount,updated_at",
+    ).eq("route_uuid", _route(route_uuid)), "uuid")
+    for item in result["items"]:
+        for name in ("regular_amount", "discounted_amount"):
+            item[name] = money(item.get(name))
+    return result
 
 
-def live(tx, route_uuid, args):
-    where, params = ["route_uuid = %s", "archived_at IS NULL"], [_route(tx, route_uuid)]
+def live(route_uuid, args):
+    query = live_table(
+        "current_value",
+        "uuid,type,stop_uuid,bus_type_uuid,arrival_status,occupancy_level,"
+        "fare_origin_stop_uuid,fare_destination_stop_uuid,fare_regular_amount,"
+        "fare_discounted_amount,confidence,source,report_uuid:source_report_uuid,"
+        "last_reported_at,expires_at",
+    ).eq("route_uuid", _route(route_uuid))
     if args.get("stop_uuid"):
-        where.append("(stop_uuid = %s OR type = 'fare')")
-        params.append(v.uuid(args["stop_uuid"], "stop_uuid"))
-    result = page(tx, args,
-                  "SELECT uuid, type, stop_uuid, bus_type_uuid, arrival_status, occupancy_level,"
-                  " fare_origin_stop_uuid, fare_destination_stop_uuid, fare_regular_amount,"
-                  " fare_discounted_amount, confidence, source, source_report_uuid AS report_uuid,"
-                  " last_reported_at, expires_at <= now() AS stale,"
-                  " GREATEST(0, EXTRACT(EPOCH FROM now() - last_reported_at))::int AS age_seconds"
-                  " FROM public.current_value",
-                  where, params, [("uuid", "uuid")])
+        stop = v.uuid(args["stop_uuid"], "stop_uuid")
+        query = query.or_(f"stop_uuid.eq.{stop},type.eq.fare")
+    result = page(args, query, "uuid")
+    now = datetime.now(timezone.utc)
     for item in result["items"]:
         verified = item["source"] == "admin" or item["confidence"] != "low"
         item["status"] = "Verified" if verified else "Unconfirmed"
-        item["freshness_seconds"] = int(WINDOWS[item["type"]].total_seconds())
+        item["freshness_seconds"] = FRESHNESS_S[item["type"]]
+        item["stale"] = parse_time(item.pop("expires_at")) <= now
+        item["age_seconds"] = max(0, int(
+            (now - parse_time(item["last_reported_at"])).total_seconds()))
+        for name in ("fare_regular_amount", "fare_discounted_amount"):
+            item[name] = money(item.get(name))
     return result
