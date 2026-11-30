@@ -5,7 +5,7 @@ from flask import Flask, request
 
 import supabase_client  # noqa: F401  (loads .env before settings are read)
 from sentinel import (account, admin, audit, auth, catalog, config, health, moderation,
-                      reports, responses, retention)
+                      proxy, reports, responses, retention)
 from sentinel import validate as v
 from sentinel.codes import Op
 from sentinel.http import install, reply
@@ -17,6 +17,7 @@ def create_app(settings=None):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
     install(app, settings["ALLOWED_ORIGINS"])
+    proxy.install(app, settings)  # after install, so the time budget starts first
 
     def public(handler, *extra):
         return reply(handler(*extra, request.args))
