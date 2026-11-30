@@ -27,7 +27,7 @@ python -m sentinel.auth <account_uuid>   # mint a stub token (needs SESSION_SECR
 vercel deploy
 ```
 
-The app does not read `.env` files; export the variables in your shell.
+Locally, copy `.env.example` to `.env`; `supabase_client.py` loads it.
 
 ## Environment variables
 
@@ -35,7 +35,8 @@ Names only here; values stay in Vercel or your shell. See `.env.example`.
 
 | Name | Purpose |
 |---|---|
-| `DATABASE_URL` | Postgres connection string. Use Supabase's transaction pooler (port 6543) with a role that bypasses RLS. Empty: database routes answer `UNAVAILABLE`. |
+| `SUPABASE_URL` | The Supabase project URL. |
+| `SUPABASE_KEY` | The secret (`sb_secret_...`) or legacy `service_role` key. Server only. Publishable and anon keys are refused. |
 | `SESSION_SECRET` | Signs stub session tokens; long and random. Empty: all tokens are rejected. |
 | `ALLOWED_ORIGINS` | Comma-separated CORS allow-list of exact origins. |
 | `CRON_SECRET` | Vercel sends it to `/api/cron/retention`. Empty: the job is refused. |
@@ -44,10 +45,16 @@ Names only here; values stay in Vercel or your shell. See `.env.example`.
 
 ## Layout
 
-`app.py` holds routes only. `sentinel/` holds the logic: `codes` (operation codes), `http`
-(envelope, errors, CORS), `config`, `db`, `auth`, `validate`, `paging`, `catalog`,
-`reports`, `responses`, `quality` (confidence), `moderation`, `admin`, `account`, `audit`,
-`retention`.
+`app.py` holds routes only. `supabase_client.py` is the connection. `sentinel/` holds the
+logic: `codes` (operation codes), `http` (envelope, errors, CORS), `config`, `db`, `auth`,
+`validate`, `paging`, `health`, `catalog`, `reports`, `responses`, `moderation`, `admin`,
+`account`, `audit`, `retention`.
+
+## Database
+
+Apply `v1.0.0.sql`, then `v1.0.1.sql` (the functions behind every multi-step write,
+including confidence scoring) in the Supabase SQL editor. `/api/health` needs only
+v1.0.0. The tests mock Supabase, so they do not exercise any SQL.
 
 ## Rules
 
@@ -56,8 +63,11 @@ Names only here; values stay in Vercel or your shell. See `.env.example`.
 2. Operation codes exist only in `sentinel/codes.py`.
 3. Clients see the plain registry message. Exception text is logged, never returned.
 4. Never log or store a reporter's coordinates. Never show a reporter to other riders.
-5. Every request fits Vercel Hobby's 10 s: use `db.transaction()` (timeouts and deadline),
-   page every list (default 50, max 100), batch writes (max 200 rows, one statement).
+5. Every request fits Vercel Hobby's 10 s: database work has an 8 s budget; page every
+   list (default 50, max 100); batch writes (max 200 rows, one call).
+   Every database call goes through `sentinel/db.py` and `supabase_client.get_supabase`
+   with `require_server_key=True`. HTTP/1.1, 6 requests at a time, a dropped read is
+   retried once and a write never. A write needing several steps is a Postgres function.
 6. Writes are idempotent: a repeated identical request takes effect once. Reports,
    favorites and admin rows use a client-minted `uuid`; moderator actions use a
    client-minted `action_uuid`; admin rows apply only when `updated_at` is newer.
@@ -73,8 +83,7 @@ Names only here; values stay in Vercel or your shell. See `.env.example`.
 
 Change these deliberately, together with the specs.
 
-- Direct Postgres (psycopg), not the Supabase REST API: report writes need transactions
-  and locks.
+- Page cursors are offsets, so rows added while paging can repeat or be skipped.
 - Confidence is the sum of distinct riders' trust weights, so one weight-3 rider is High.
 - The daily report limit is a rolling 24 hours.
 - Proximity means within 300 m of any stop on the route.

@@ -1,11 +1,10 @@
-"""Environment variables. Values are never committed."""
+"""App settings. SUPABASE_URL and SUPABASE_KEY are read by supabase_client."""
 import os
 
 
 def load():
     origins = os.environ.get("ALLOWED_ORIGINS", "")
     return {
-        "DATABASE_URL": os.environ.get("DATABASE_URL", ""),
         "SESSION_SECRET": os.environ.get("SESSION_SECRET", ""),
         "CRON_SECRET": os.environ.get("CRON_SECRET", ""),
         "APPEAL_EMAIL": os.environ.get("APPEAL_EMAIL", ""),

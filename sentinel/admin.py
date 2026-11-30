@@ -5,10 +5,12 @@ new or strictly newer (db-design-choices.md section 6), so a repeat does nothing
 """
 import csv
 import io
+from datetime import datetime, time
+from decimal import Decimal
 
-from . import audit
 from . import validate as v
 from .codes import Op
+from .db import rpc, table as db_table
 from .http import ApiError
 from .paging import page
 
@@ -105,59 +107,41 @@ def parse(columns, items):
     return rows
 
 
-def write(tx, actor, resource, items):
+def _json(value):
+    """Make a parsed value JSON-safe for the database function."""
+    if isinstance(value, (datetime, time)):
+        return value.isoformat()
+    return str(value) if isinstance(value, Decimal) else value
+
+
+def write(actor, resource, items):
     table, columns = _resource(resource)
     rows = parse(columns, items)
     for row in rows:
         row["created_by"] = actor["uuid"]  # stamped by the server, never from input
         row["created_at"] = row["updated_at"]
-    names = list(rows[0])
-    one = "(" + ", ".join(["%s"] * len(names)) + ")"
-    updates = ", ".join(f"{n} = EXCLUDED.{n}" for n in names
-                        if n not in ("uuid", "created_by", "created_at"))
-    stamp = f"COALESCE({table}.updated_at, '-infinity'::timestamptz)"
-    written = tx.all(
-        f"INSERT INTO public.{table} ({', '.join(names)})"
-        f" VALUES {', '.join([one] * len(rows))}"
-        f" ON CONFLICT (uuid) DO UPDATE SET {updates}"
-        f" WHERE {stamp} < EXCLUDED.updated_at"
-        f" OR (EXCLUDED.archived_at IS NOT NULL AND {table}.archived_at IS NULL"
-        f" AND {stamp} <= EXCLUDED.updated_at)"
-        " RETURNING uuid",
-        [row[name] for row in rows for name in names])
-    if written:
-        # One audit row per batch keeps the request short.
-        audit.record(tx, actor, f"{table}.write", table, None,
-                     {"uuids": [row["uuid"] for row in written]})
-    result = {"received": len(rows), "written": len(written)}
+    payload = [{name: _json(value) for name, value in row.items()} for row in rows]
+    # One statement in the database, so a repeated batch writes nothing.
+    written = rpc("ss_admin_write", p_actor=actor["uuid"], p_table=table,
+                  p_rows=payload)["written"]
+    result = {"received": len(rows), "written": written}
     return result, Op.SAVED if written else Op.ALREADY_DONE
 
 
-def listing(tx, resource, args):
+def listing(resource, args):
     table, columns = _resource(resource)
-    return page(tx, args,
-                f"SELECT uuid, {', '.join(columns)}, updated_at, archived_at FROM public.{table}",
-                [], [], [("uuid", "uuid")])
+    selected = ",".join(["uuid", *columns, "updated_at", "archived_at"])
+    return page(args, db_table(table).select(selected), "uuid")
 
 
-def analytics(tx, args):
+def analytics(args):
     # Aggregates are shown only when backed by 5 or more reports.
-    where, params = ["report_count >= 5"], []
+    query = db_table("analytics_daily").select(
+        "uuid,day,route_uuid,metric,value,report_count").gte("report_count", 5)
     if args.get("from"):
-        where.append("day >= %s")
-        params.append(v.day(args["from"], "from"))
+        query = query.gte("day", v.day(args["from"], "from").isoformat())
     if args.get("to"):
-        where.append("day <= %s")
-        params.append(v.day(args["to"], "to"))
-    result = page(tx, args,
-                  "SELECT uuid, day, route_uuid, metric, value, report_count"
-                  " FROM public.analytics_daily",
-                  where, params, [("day", "date"), ("uuid", "uuid")])
-    fresh = tx.one(
-        "SELECT count(*) AS routes, count(*) FILTER (WHERE EXISTS ("
-        " SELECT 1 FROM public.report p WHERE p.route_uuid = r.uuid AND p.status = 'published'"
-        " AND p.reported_at > now() - interval '30 minutes')) AS fresh"
-        " FROM public.route r WHERE r.is_active AND r.archived_at IS NULL")
-    result["fresh_route_share_now"] = (
-        round(fresh["fresh"] / fresh["routes"], 4) if fresh and fresh["routes"] else None)
+        query = query.lte("day", v.day(args["to"], "to").isoformat())
+    result = page(args, query, "day", "uuid")
+    result["fresh_route_share_now"] = rpc("ss_fresh_route_share")
     return result

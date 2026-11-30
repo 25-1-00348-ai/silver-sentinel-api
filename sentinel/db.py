@@ -1,63 +1,42 @@
-"""Postgres access: one transaction per request, bounded to fit Vercel's 10 s.
+"""Every database call goes through here, and through supabase_client.
 
-Worst case: the last statement starts just before DEADLINE_S and runs for
-STATEMENT_MS, which is 8.5 s.
+Reads are table queries. Writes needing several steps are Postgres functions
+(migration v1.0.1), so each stays one atomic transaction.
 """
-import time
-from contextlib import contextmanager
+from datetime import datetime, timezone
 
-import psycopg
-from psycopg.rows import dict_row
-from psycopg.types.string import TextLoader
+import supabase_client
 
 from .codes import Op
-from .http import ApiError
-
-CONNECT_TIMEOUT_S = 3
-DEADLINE_S = 6.0
-STATEMENT_MS = 2500
-LOCK_MS = 2000
 
 
-class Tx:
-    def __init__(self, conn, deadline):
-        self._conn = conn
-        self._deadline = deadline
-
-    def _execute(self, sql, params):
-        if time.monotonic() > self._deadline:
-            raise ApiError(Op.TIMEOUT)
-        return self._conn.execute(sql, params)
-
-    def all(self, sql, params=()):
-        return self._execute(sql, params).fetchall()
-
-    def one(self, sql, params=()):
-        return self._execute(sql, params).fetchone()
-
-    def run(self, sql, params=()):
-        return self._execute(sql, params).rowcount
+def table(name):
+    return supabase_client.get_supabase(require_server_key=True).table(name)
 
 
-class Database:
-    def __init__(self, url):
-        self.url = url
-
-    @contextmanager
-    def transaction(self):
-        if not self.url:
-            raise ApiError(Op.UNAVAILABLE)
-        deadline = time.monotonic() + DEADLINE_S
-        # prepare_threshold=None: required by Supabase's transaction pooler.
-        with psycopg.connect(self.url, connect_timeout=CONNECT_TIMEOUT_S,
-                             row_factory=dict_row, prepare_threshold=None) as conn:
-            conn.adapters.register_loader("uuid", TextLoader)  # uuids compare as str
-            with conn.transaction():
-                conn.execute(f"SET LOCAL statement_timeout = {STATEMENT_MS}")
-                conn.execute(f"SET LOCAL lock_timeout = {LOCK_MS}")
-                yield Tx(conn, deadline)
+def live_table(name, columns):
+    """A select on rows that are not archived."""
+    return table(name).select(columns).is_("archived_at", "null")
 
 
-def lock(tx, name):
-    """Serialize work on one name until the transaction ends."""
-    tx.run("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (name,))
+def rows(query):
+    return query.execute().data
+
+
+def first(query):
+    found = rows(query.limit(1))
+    return found[0] if found else None
+
+
+def rpc(function, **params):
+    client = supabase_client.get_supabase(require_server_key=True)
+    return client.rpc(function, params).execute().data
+
+
+def write_rpc(function, **params):
+    """Call a write function that answers {"result": "SAVED" | "ALREADY_DONE"}."""
+    return Op[rpc(function, **params)["result"]]
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()

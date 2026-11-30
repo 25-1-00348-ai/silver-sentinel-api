@@ -13,6 +13,7 @@ import sys
 import time
 
 from .codes import Op
+from .db import first, live_table
 from .http import ApiError
 
 TTL_S = 12 * 3600
@@ -47,13 +48,12 @@ def read_token(header, secret):
     return account_uuid
 
 
-def session(tx, header, settings, roles=CONTRIBUTORS, active=True):
+def session(header, settings, roles=CONTRIBUTORS, active=True):
     """Return the signed-in account. active=False admits suspended/deleting users."""
     account_uuid = read_token(header, settings["SESSION_SECRET"])
-    account = tx.one(
-        "SELECT uuid, role, status, suspension_reason, trust_weight, locale, consented_at,"
-        " privacy_notice_version, deletion_requested_at, display_name"
-        " FROM public.account WHERE uuid = %s AND archived_at IS NULL", (account_uuid,))
+    account = first(live_table(
+        "account", "uuid,role,status,suspension_reason,trust_weight,locale,consented_at,"
+        "privacy_notice_version,deletion_requested_at,display_name").eq("uuid", account_uuid))
     if not account:
         raise ApiError(Op.UNAUTHENTICATED)
     if active:
