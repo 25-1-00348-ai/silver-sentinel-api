@@ -47,12 +47,12 @@ Names only here; values stay in Vercel or your shell. See `.env.example`.
 
 `app.py` holds routes only. `supabase_client.py` is the connection. `sentinel/` holds the
 logic: `codes` (operation codes), `http` (envelope, errors, CORS), `config`, `db`, `auth`,
-`validate`, `paging`, `health`, `catalog`, `reports`, `responses`, `moderation`, `admin`,
+`validate`, `paging`, `registry` (tables), `sync`, `health`, `catalog`, `reports`, `responses`, `moderation`, `admin`,
 `account`, `audit`, `retention`.
 
 ## Database
 
-Apply `v1.0.0.sql`, then `v1.0.1.sql` (the functions behind every multi-step write,
+Apply `v1.0.0.sql`, then `v1.0.1.sql`, then `v1.0.2.sql` (sync). v1.0.1 holds the functions (every multi-step write,
 including confidence scoring) in the Supabase SQL editor. `/api/health` needs only
 v1.0.0. The tests mock Supabase, so they do not exercise any SQL.
 
@@ -107,3 +107,12 @@ Browsers reach this API only through the web app's server proxy (`server/api/[..
 - Every response carries the API key header, including responses to direct callers, so it
   identifies the back-end but is not a secret. Never use it to authorise anything.
 - CORS allows only `ALLOWED_ORIGINS`.
+
+## Sync and the table registry
+
+The API reference is `../silver-sentinel-specs/Design/api/README.md`; update it with any route,
+payload, code or access change. `sentinel/registry.py` declares each table's columns, parents
+and who may read or write it; sync routes and admin resources are generated from it. A new
+table needs a registry entry (parents first) and a migration giving it `uuid`,
+`server_updated_at` with the `ss_touch` trigger and, if clients write it, a place in
+`ss_sync_push`.

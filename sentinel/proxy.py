@@ -16,22 +16,24 @@ API_KEY_HEADER = "X-Silver-Sentinel-Api-Proxy-Key"
 WEB_ONLY_PREFIXES = ("/api/moderation/", "/api/admin/")
 
 
-def install(app, settings):
+def is_web(settings):
+    """Whether this request may use web-only access."""
     web_key = settings.get("WEB_PROXY_KEY", "")
+    if not web_key:
+        return not settings.get("VERCEL_ENV")  # closed on Vercel, open locally
+    sent = request.headers.get(WEB_KEY_HEADER, "")
+    return hmac.compare_digest(sent.encode(), web_key.encode())
+
+
+def install(app, settings):
     api_key = settings.get("API_PROXY_KEY", "")
-    on_vercel = bool(settings.get("VERCEL_ENV"))
 
     @app.before_request
     def guard():
         rule = request.url_rule  # the matched route, not the raw path
         if rule is None or not rule.rule.startswith(WEB_ONLY_PREFIXES):
             return None
-        if not web_key:
-            return reply(op=Op.WEB_ONLY) if on_vercel else None
-        sent = request.headers.get(WEB_KEY_HEADER, "")
-        if not hmac.compare_digest(sent.encode(), web_key.encode()):
-            return reply(op=Op.WEB_ONLY)
-        return None
+        return None if is_web(settings) else reply(op=Op.WEB_ONLY)
 
     @app.after_request
     def identify(response):

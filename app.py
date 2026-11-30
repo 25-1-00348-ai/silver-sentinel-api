@@ -5,7 +5,7 @@ from flask import Flask, request
 
 import supabase_client  # noqa: F401  (loads .env before settings are read)
 from sentinel import (account, admin, audit, auth, catalog, config, health, moderation,
-                      proxy, reports, responses, retention)
+                      proxy, registry, reports, responses, retention, sync)
 from sentinel import validate as v
 from sentinel.codes import Op
 from sentinel.http import install, reply
@@ -99,6 +99,31 @@ def create_app(settings=None):
     def respond(report_uuid):
         return signed_in(lambda u: responses.respond(u, report_uuid, v.body(request)))
 
+    # Synchronization: one set of routes per registry table
+    def add_sync_routes(name):
+        def pull():
+            return signed_in(lambda u: (
+                sync.pull(name, u, proxy.is_web(settings), request.args), Op.OK))
+
+        def count():
+            return signed_in(lambda u: (
+                sync.count(name, u, proxy.is_web(settings), request.args), Op.OK))
+
+        def push():
+            return signed_in(lambda u: sync.push(
+                name, u, proxy.is_web(settings), v.body(request)))
+
+        app.add_url_rule(f"/api/sync/{name}", f"pull_{name}", pull, methods=["GET"])
+        app.add_url_rule(f"/api/sync/{name}/count", f"count_{name}", count, methods=["GET"])
+        app.add_url_rule(f"/api/sync/{name}", f"push_{name}", push, methods=["POST"])
+
+    for name in registry.TABLES:
+        add_sync_routes(name)
+
+    @app.get("/api/admin/sync/full")
+    def full_sync():
+        return signed_in(lambda u: (sync.full(u, request.args), Op.OK), auth.ADMINS)
+
     # Moderation
     def moderator(action):
         return signed_in(action, auth.MODERATORS)
@@ -110,6 +135,10 @@ def create_app(settings=None):
     @app.post("/api/moderation/queue/<item_uuid>/decision")
     def decide(item_uuid):
         return moderator(lambda u: moderation.decide(u, item_uuid, v.body(request)))
+
+    @app.get("/api/moderation/low-confidence")
+    def low_confidence():
+        return moderator(lambda u: (moderation.low_confidence(request.args), Op.OK))
 
     @app.get("/api/moderation/contributors")
     def contributors():

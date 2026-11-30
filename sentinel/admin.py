@@ -13,63 +13,16 @@ from .codes import Op
 from .db import rpc, table as db_table
 from .http import ApiError
 from .paging import page
+from .registry import BY_SLUG
 
 MAX_BATCH = 200
-OPTIONAL = True
-REQUIRED = False
 
 
-def _rank(value, field):
-    return v.integer(value, field)
-
-
-def _days(value, field):
-    return v.choice(value, field, ("weekday", "saturday", "sunday_holiday"))
-
-
-def _latitude(value, field):
-    return v.number(value, field, -90, 90)
-
-
-def _longitude(value, field):
-    return v.number(value, field, -180, 180)
-
-
-def _long_text(value, field):
-    return v.text(value, field, 2000)
-
-
-# resource -> (table, {column: (parser, optional)})
-RESOURCES = {
-    "bus-types": ("bus_type", {"name": (v.text, REQUIRED), "rank": (_rank, OPTIONAL)}),
-    "routes": ("route", {
-        "code": (v.text, REQUIRED), "name": (v.text, REQUIRED),
-        "origin_name": (v.text, REQUIRED), "destination_name": (v.text, REQUIRED),
-        "is_active": (v.boolean, REQUIRED), "rank": (_rank, OPTIONAL)}),
-    "stops": ("stop", {
-        "name": (v.text, REQUIRED), "latitude": (_latitude, REQUIRED),
-        "longitude": (_longitude, REQUIRED)}),
-    "route-stops": ("route_stop", {
-        "route_uuid": (v.uuid, REQUIRED), "stop_uuid": (v.uuid, REQUIRED),
-        "rank": (_rank, REQUIRED)}),
-    "schedules": ("baseline_schedule", {
-        "route_uuid": (v.uuid, REQUIRED), "stop_uuid": (v.uuid, OPTIONAL),
-        "bus_type_uuid": (v.uuid, OPTIONAL), "day_type": (_days, REQUIRED),
-        "departure_time": (v.clock, REQUIRED)}),
-    "fares": ("baseline_fare", {
-        "route_uuid": (v.uuid, REQUIRED), "bus_type_uuid": (v.uuid, REQUIRED),
-        "origin_stop_uuid": (v.uuid, REQUIRED), "destination_stop_uuid": (v.uuid, REQUIRED),
-        "regular_amount": (v.money, REQUIRED), "discounted_amount": (v.money, OPTIONAL)}),
-    "settings": ("app_setting", {
-        "feature": (v.text, REQUIRED), "name": (v.text, REQUIRED),
-        "value": (_long_text, REQUIRED)}),
-}
-
-
-def _resource(name):
-    if name not in RESOURCES:
+def _resource(slug):
+    if slug not in BY_SLUG:
         raise ApiError(Op.NOT_FOUND)
-    return RESOURCES[name]
+    table = BY_SLUG[slug]
+    return table.name, {name: (c.parse, c.optional) for name, c in table.writable.items()}
 
 
 def read_items(request):
@@ -134,7 +87,7 @@ def listing(resource, args):
     return page(args, db_table(table).select(selected), "uuid")
 
 
-def analytics(args):
+def _filtered(args):
     # Aggregates are shown only when backed by 5 or more reports.
     query = db_table("analytics_daily").select(
         "uuid,day,route_uuid,metric,value,report_count").gte("report_count", 5)
@@ -142,6 +95,19 @@ def analytics(args):
         query = query.gte("day", v.day(args["from"], "from").isoformat())
     if args.get("to"):
         query = query.lte("day", v.day(args["to"], "to").isoformat())
-    result = page(args, query, "day", "uuid")
+    return query
+
+
+def analytics(args):
+    """A table of rows, or with format=csv the same page as CSV text."""
+    form = v.choice(args.get("format", "json"), "format", ("json", "csv"))
+    result = page(args, _filtered(args), "day", "uuid")
+    if form == "csv":
+        out = io.StringIO()
+        names = ["day", "route_uuid", "metric", "value", "report_count"]
+        writer = csv.DictWriter(out, names, extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(result.pop("items"))
+        result["csv"] = out.getvalue()
     result["fresh_route_share_now"] = rpc("ss_fresh_route_share")
     return result
