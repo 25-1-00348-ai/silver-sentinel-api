@@ -10,6 +10,12 @@ class Op(Enum):
     SAVED = ("SAVED", 200, "Saved.")
     ALREADY_DONE = ("ALREADY_DONE", 200, "This was already done.")
 
+    PARTLY_SAVED = ("PARTLY_SAVED", 200, "Some items were not saved.")
+    # Per-row outcomes of a sync push.
+    STALE_WRITE = ("STALE_WRITE", 409, "A newer version is already saved.")
+    PARENT_MISSING = ("PARENT_MISSING", 409, "Something this item depends on is not here yet.")
+    NOT_PUSHABLE = ("NOT_PUSHABLE", 403, "These records cannot be changed this way.")
+
     INVALID_INPUT = ("INVALID_INPUT", 400, "Some of the information sent is not valid.")
     UNAUTHENTICATED = ("UNAUTHENTICATED", 401, "Please sign in to continue.")
     FORBIDDEN = ("FORBIDDEN", 403, "You are not allowed to do this.")

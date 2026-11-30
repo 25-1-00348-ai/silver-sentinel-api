@@ -5,7 +5,7 @@ uuid), so a late retry cannot undo a newer action.
 """
 from . import validate as v
 from .codes import Op
-from .db import first, live_table, rows, table, write_rpc
+from .db import first, live_table, now, rows, table, write_rpc
 from .http import ApiError
 from .paging import page
 
@@ -28,6 +28,17 @@ def queue(args):
     for item in result["items"]:
         item.update(by_id.get(item["report_uuid"], {}))
     return result
+
+
+def low_confidence(args):
+    """Unconfirmed crowd values that are still fresh, for review."""
+    query = live_table(
+        "current_value",
+        "uuid,type,route_uuid,stop_uuid,bus_type_uuid,arrival_status,occupancy_level,"
+        "fare_regular_amount,fare_discounted_amount,report_uuid:source_report_uuid,"
+        "last_reported_at,expires_at",
+    ).eq("confidence", "low").eq("source", "crowd").gt("expires_at", now())
+    return page(args, query, "last_reported_at", "uuid")
 
 
 def contributors(args):
