@@ -13,6 +13,8 @@ class Op(Enum):
     INVALID_INPUT = ("INVALID_INPUT", 400, "Some of the information sent is not valid.")
     UNAUTHENTICATED = ("UNAUTHENTICATED", 401, "Please sign in to continue.")
     FORBIDDEN = ("FORBIDDEN", 403, "You are not allowed to do this.")
+    # Deliberately not an authentication failure: the web app must not sign the user out.
+    WEB_ONLY = ("WEB_ONLY", 403, "This is only available through the website.")
     SUSPENDED = ("SUSPENDED", 403, "Your account is suspended.")
     CONSENT_REQUIRED = ("CONSENT_REQUIRED", 403, "Please accept the privacy notice first.")
     DELETION_PENDING = ("DELETION_PENDING", 403, "This account is scheduled for deletion.")

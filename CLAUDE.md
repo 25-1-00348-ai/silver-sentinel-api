@@ -94,3 +94,16 @@ Change these deliberately, together with the specs.
 - Analytics days are UTC; daily active users counts reporters only.
 - Stale entries are flagged `stale`; clients read `/schedules` and `/fares` for fallback.
 - Analytics are returned as JSON rows; clients build the CSV.
+
+## Web proxy
+
+Browsers reach this API only through the web app's server proxy (`server/api/[...path].ts`).
+
+- `SILVER_SENTINEL_WEB_PROXY_KEY` and `SILVER_SENTINEL_API_PROXY_KEY`: same values in the web
+  and API projects. Unset closes the guard on Vercel (`VERCEL_ENV`) and opens it locally.
+- Web-only routes are `/api/moderation/*` and `/api/admin/*` (`sentinel/proxy.py`). They need
+  the web key and answer `WEB_ONLY` (403, not 401) without it. The other routes stay open,
+  because the Android app calls them directly.
+- Every response carries the API key header, including responses to direct callers, so it
+  identifies the back-end but is not a secret. Never use it to authorise anything.
+- CORS allows only `ALLOWED_ORIGINS`.
