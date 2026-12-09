@@ -23,7 +23,7 @@ python -m venv .venv
 pip install -r requirements-dev.txt
 pytest                                   # the database is mocked
 flask --app app run --port 5000          # then GET http://localhost:5000/api/health
-python -m sentinel.auth <account_uuid>   # mint a stub token (needs SESSION_SECRET)
+python -m sentinel.auth <account_uuid>   # mint a development token (needs SESSION_SECRET)
 vercel deploy
 ```
 
@@ -37,7 +37,8 @@ Names only here; values stay in Vercel or your shell. See `.env.example`.
 |---|---|
 | `SUPABASE_URL` | The Supabase project URL. |
 | `SUPABASE_KEY` | The secret (`sb_secret_...`) or legacy `service_role` key. Server only. Publishable and anon keys are refused. |
-| `SESSION_SECRET` | Signs stub session tokens; long and random. Empty: all tokens are rejected. |
+| `SESSION_SECRET` | Signs session tokens; long and random. Empty: all tokens are rejected and sign-in answers `UNAVAILABLE`. |
+| `GOOGLE_CLIENT_ID` | The Google OAuth **web** client id(s) a sign-in token must be issued for; comma-separated. Not a secret. Empty: sign-in answers `UNAVAILABLE`. |
 | `ALLOWED_ORIGINS` | Comma-separated CORS allow-list of exact origins. |
 | `CRON_SECRET` | Vercel sends it to `/api/cron/retention`. Empty: the job is refused. |
 | `APPEAL_EMAIL` | Shown to suspended users. |
@@ -48,7 +49,7 @@ Names only here; values stay in Vercel or your shell. See `.env.example`.
 `app.py` holds routes only. `supabase_client.py` is the connection. `sentinel/` holds the
 logic: `codes` (operation codes), `http` (envelope, errors, CORS), `config`, `db`, `auth`,
 `validate`, `paging`, `registry` (tables), `sync`, `health`, `catalog`, `reports`, `responses`, `moderation`, `admin`,
-`account`, `audit`, `retention`.
+`account`, `audit`, `retention`, `google_token` (checks a Google ID token), `signin` (finds or creates the account and issues the session token).
 
 ## Database
 
@@ -73,7 +74,7 @@ v1.0.0. The tests mock Supabase, so they do not exercise any SQL.
    client-minted `action_uuid`; admin rows apply only when `updated_at` is newer.
 7. The server stamps actor columns (`created_by`, ...); never accept them from clients.
 8. Server `id` columns never leave the server.
-9. Sign-in is a stub (`sentinel/auth.py`) until it is specified. No route issues tokens.
+9. Sign-in is `POST /api/auth/google` (spec: `../silver-sentinel-specs/Design/auth/google-sign-in.md`). Never log or store an ID token or an email. A suspended or deleting account still gets a token so the app can show why.
 10. CORS allows only the origins in `ALLOWED_ORIGINS`.
 11. Pin dependencies in `requirements.txt`; test-only ones go in `requirements-dev.txt`.
 12. Tests mock the database. Add one with every behaviour change and run `pytest`.
