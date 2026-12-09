@@ -4,14 +4,14 @@ import logging
 from flask import Flask, request
 
 import supabase_client  # noqa: F401  (loads .env before settings are read)
-from sentinel import (account, admin, audit, auth, catalog, config, health, moderation,
-                      proxy, registry, reports, responses, retention, sync)
+from sentinel import (account, admin, audit, auth, catalog, config, google_token, health,
+                      moderation, proxy, registry, reports, responses, retention, signin, sync)
 from sentinel import validate as v
 from sentinel.codes import Op
 from sentinel.http import install, reply
 
 
-def create_app(settings=None):
+def create_app(settings=None, verify_google=google_token.verify):
     settings = settings or config.load()
     logging.basicConfig(level=settings["LOG_LEVEL"])
     app = Flask(__name__, static_folder=None)
@@ -60,6 +60,11 @@ def create_app(settings=None):
     @app.get("/api/routes/<route_uuid>/live")
     def live(route_uuid):
         return public(catalog.live, route_uuid)
+
+    # Sign-in (no token needed: the Google ID token is the proof)
+    @app.post("/api/auth/google")
+    def sign_in_with_google():
+        return reply(*signin.google(v.body(request), settings, verify_google))
 
     # The signed-in user (suspended users may still read, and delete their account)
     @app.get("/api/me")

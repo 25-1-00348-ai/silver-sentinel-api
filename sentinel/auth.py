@@ -1,9 +1,10 @@
-"""STUB bearer sessions, until sign-in is specified.
+"""Bearer sessions.
 
-A token is a signed (account uuid, expiry). No route issues tokens; developers
-mint them with `python -m sentinel.auth <account_uuid>`. Role and status are
-read from the database on every request. Without SESSION_SECRET every token is
-rejected. Replace issue()/read_token() when Google Sign-In is specified.
+A token is a signed (account uuid, expiry). POST /api/auth/google (sentinel/signin.py) issues
+them after checking a Google ID token; developers can also mint one with
+`python -m sentinel.auth <account_uuid>`. Role and status are read from the database on every
+request. Without SESSION_SECRET every token is rejected. There is no refresh or revocation of
+one token: it lasts TTL_S, and the client signs in with Google again.
 """
 import base64
 import hashlib

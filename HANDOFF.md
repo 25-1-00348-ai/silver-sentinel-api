@@ -8,15 +8,17 @@ this file records state and risk. The cross-repository audit is in
 
 - Built: browsing, account, favorites, reports, responses, moderation, administration, sync,
   retention.
-- Not built: sign-in and account creation. Tokens are a stub.
-- Tests: 209 passed on Python 3.12. The database is mocked.
+- Sign-in and account creation: `POST /api/auth/google`, built on branch `feature/google-sign-in`
+  and tested with a faked Google check. **Not yet run against real Google**: it needs
+  `GOOGLE_CLIENT_ID` set in Vercel and a real sign-in from the Android app.
+- Tests: 242 passed on Python 3.12. The database is mocked.
 - Deployed at `https://silver-sentinel-api.vercel.app`: health is OK, transit lists are empty.
 
 ## Do first
 
 1. Add dummy route data (F-04); the deployed `route` table is empty. Owner: Francois-Beltran.
 2. Add a CI job that applies every migration to a real PostgreSQL.
-3. Specify and build sign-in and account creation (F-02, F-03). Owner: Francois-Beltran.
+3. Set `GOOGLE_CLIENT_ID` in Vercel, then record one real sign-in (F-02, F-03). Owner: Francois-Beltran.
 
 F-01 is resolved: v1.0.1 and v1.0.2 were applied to the deployed database on 2026-12-08.
 

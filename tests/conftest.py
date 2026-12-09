@@ -59,11 +59,12 @@ def account(role="contributor", **changes):
             "display_name": "Rider", **changes}
 
 
-def make_client():
+def make_client(verify_google=None, **changes):
     settings = {"SESSION_SECRET": SECRET, "CRON_SECRET": "cron",
                 "APPEAL_EMAIL": "appeal@example.org", "ALLOWED_ORIGINS": {ORIGIN},
-                "LOG_LEVEL": "INFO"}
-    return create_app(settings).test_client()
+                "LOG_LEVEL": "INFO", "GOOGLE_CLIENT_ID": ["web-client-id"], **changes}
+    options = {"verify_google": verify_google} if verify_google else {}
+    return create_app(settings, **options).test_client()
 
 
 @pytest.fixture
