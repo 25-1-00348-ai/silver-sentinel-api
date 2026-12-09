@@ -2,7 +2,8 @@
 import time
 
 ISSUERS = ("accounts.google.com", "https://accounts.google.com")
-MAX_AGE_S = 5 * 60   # a token issued longer ago is refused, so a copied one stops working
+# Google's own expiry (one hour) bounds how long a token is accepted. There is no shorter age
+# limit: Google Play services hands the app the same cached token for up to an hour.
 SKEW_S = 60          # how far ahead of this server's clock Google's may be
 FETCH_TIMEOUT_S = 4  # Google's keys must arrive well inside the 10 s request budget
 
@@ -22,8 +23,11 @@ def check(claims, audiences, now=None):
     issued = claims.get("iat")
     if isinstance(issued, bool) or not isinstance(issued, (int, float)):
         raise ValueError("issued time")
-    if not -SKEW_S <= now - issued <= MAX_AGE_S:
-        raise ValueError("too old")
+    if now - issued < -SKEW_S:
+        raise ValueError("issued in the future")
+    expires = claims.get("exp")
+    if isinstance(expires, bool) or not isinstance(expires, (int, float)) or expires <= now:
+        raise ValueError("expired")
     if claims.get("email_verified") not in (True, "true"):
         raise ValueError("email not verified")
     sub, email = claims.get("sub"), claims.get("email")
@@ -46,7 +50,8 @@ def verify(id_token, audiences):
             return super().__call__(url, method, body, headers, timeout=timeout, **kwargs)
 
     try:
-        claims = google_id_token.verify_oauth2_token(id_token, Request(), audience=None)
+        claims = google_id_token.verify_oauth2_token(
+            id_token, Request(), audience=None, clock_skew_in_seconds=SKEW_S)
     except TransportError as error:
         raise Unavailable from error
     return check(claims, audiences)
