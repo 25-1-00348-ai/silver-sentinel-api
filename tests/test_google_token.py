@@ -33,8 +33,12 @@ def test_a_missing_name_is_allowed_and_a_long_one_is_cut():
     {"aud": None},
     {"email_verified": False},
     {"email_verified": None},
-    {"iat": NOW - 301},          # too old: could be a copied token
     {"iat": NOW + 61},           # from the future
+    {"exp": NOW},                # expired
+    {"exp": NOW - 10},
+    {"exp": None},
+    {"exp": "tomorrow"},
+    {"exp": True},
     {"iat": "yesterday"},
     {"iat": True},
     {"sub": ""},
@@ -46,8 +50,12 @@ def test_a_token_that_fails_any_check_is_refused(changes):
         g.check(claims(**changes), AUDIENCES, NOW)
 
 
-def test_the_age_limits_are_inclusive():
-    assert g.check(claims(iat=NOW - 300), AUDIENCES, NOW)
+def test_a_token_google_cached_for_nearly_an_hour_is_accepted():
+    # The app is handed the same token for up to an hour, so its age cannot be limited.
+    assert g.check(claims(iat=NOW - 3500, exp=NOW + 100), AUDIENCES, NOW)
+
+
+def test_the_future_limit_is_inclusive():
     assert g.check(claims(iat=NOW + 60), AUDIENCES, NOW)
 
 
@@ -76,6 +84,21 @@ def test_verify_reports_unreachable_keys_as_unavailable(monkeypatch):
 
     with pytest.raises(g.Unavailable):
         g.verify("token", AUDIENCES)
+
+
+def test_verify_allows_a_little_clock_difference_with_google(monkeypatch):
+    import time
+
+    from google.oauth2 import id_token
+    seen = {}
+
+    def fake(token, request, audience=None, clock_skew_in_seconds=0):
+        seen["skew"] = clock_skew_in_seconds
+        return claims(iat=int(time.time()), exp=int(time.time()) + 3000)
+    monkeypatch.setattr(id_token, "verify_oauth2_token", fake)
+
+    assert g.verify("token", AUDIENCES)["sub"] == "123"
+    assert seen["skew"] == g.SKEW_S
 
 
 def test_verify_checks_the_claims_after_the_signature(monkeypatch):
